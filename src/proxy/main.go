@@ -29,7 +29,12 @@ import (
 
 type DomainPolicy struct {
 	AllowAll bool
-	Methods  map[string]bool
+	// Passthrough relays the TLS stream untouched instead of terminating it:
+	// the client's own ClientHello and HTTP/2 reach the origin, so the origin
+	// sees the real client. In exchange the proxy cannot read requests, so no
+	// method or path rule and no credential injection can apply to the host.
+	Passthrough bool
+	Methods     map[string]bool
 	// HasBase is false for a host listed only with paths, which then allows
 	// nothing outside them.
 	HasBase bool
@@ -189,10 +194,13 @@ var knownHTTPMethods = map[string]bool{
 func parsePolicy(key string, val json.RawMessage) (DomainPolicy, error) {
 	var star string
 	if err := json.Unmarshal(val, &star); err == nil {
-		if star != "*" {
-			return DomainPolicy{}, fmt.Errorf("invalid policy for %q: string must be \"*\", got %q", key, star)
+		switch star {
+		case "*":
+			return DomainPolicy{AllowAll: true}, nil
+		case "passthrough":
+			return DomainPolicy{AllowAll: true, Passthrough: true}, nil
 		}
-		return DomainPolicy{AllowAll: true}, nil
+		return DomainPolicy{}, fmt.Errorf("invalid policy for %q: string must be \"*\" or \"passthrough\", got %q", key, star)
 	}
 	var methods []string
 	if err := json.Unmarshal(val, &methods); err != nil {
@@ -236,6 +244,9 @@ func loadConfig(path string) (Config, error) {
 		if err != nil {
 			return nil, err
 		}
+		if policy.Passthrough && (domain == "*" || hasPath) {
+			return nil, fmt.Errorf("invalid entry %q: \"passthrough\" applies to a whole named host, not to \"*\" or a path", key)
+		}
 		entry := cfg[domain]
 		if !hasPath {
 			if entry.HasBase {
@@ -270,6 +281,11 @@ func loadConfig(path string) (Config, error) {
 		}
 		entry.Paths[normalised] = policy
 		cfg[domain] = entry
+	}
+	for domain, entry := range cfg {
+		if entry.Passthrough && len(entry.Paths) > 0 {
+			return nil, fmt.Errorf("invalid entry %q: \"passthrough\" cannot be combined with path rules", domain)
+		}
 	}
 	// Named at startup because the matching code is the only other place it is
 	// visible, and "*" reads as a floor under the listed hosts rather than the
@@ -762,6 +778,13 @@ func main() {
 		fmt.Fprintf(os.Stderr, "injecting credentials for: %s\n", strings.Join(hosts, ", "))
 	}
 
+	for host := range credentials {
+		if isPassthrough(host, cfg) {
+			fmt.Fprintf(os.Stderr, "credentials for %q cannot be injected: the host is \"passthrough\" and its traffic is not decrypted\n", host)
+			os.Exit(1)
+		}
+	}
+
 	ca, err := newCertAuthority()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "generate CA:", err)
@@ -866,6 +889,10 @@ func handle(conn net.Conn, cfg Config, ca *certAuthority, redirects Redirects, c
 			fmt.Fprintf(conn, "HTTP/1.1 403 Forbidden\r\n\r\n")
 			return
 		}
+		if isPassthrough(host, cfg) {
+			handlePassthrough(conn, br, host, req.Host, redirects)
+			return
+		}
 		fmt.Fprintf(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
 		handleMITM(conn, host, req.Host, cfg, ca, redirects, credentials)
 	} else {
@@ -935,6 +962,93 @@ func handle(conn net.Conn, cfg Config, ca *certAuthority, redirects Redirects, c
 		}
 		resp.Write(conn)
 	}
+}
+
+// isPassthrough reports whether CONNECTs to host are relayed undecrypted. The
+// path is empty on purpose: a passthrough entry has no path rules, and a host
+// that has them is never a passthrough host.
+func isPassthrough(host string, cfg Config) bool {
+	p, ok := lookupPolicy(host, "", cfg)
+	return ok && p.Passthrough
+}
+
+// replayConn lets crypto/tls read a ClientHello from r without ever writing
+// to, or closing, the real connection.
+type replayConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c replayConn) Read(p []byte) (int, error)  { return c.r.Read(p) }
+func (c replayConn) Write(p []byte) (int, error) { return 0, io.ErrClosedPipe }
+func (c replayConn) Close() error                { return nil }
+
+var errHelloSeen = errors.New("client hello read")
+
+// peekClientHello reads the ClientHello from r and returns its SNI together
+// with every byte consumed, so the caller can replay them upstream unchanged.
+func peekClientHello(r io.Reader) (sni string, consumed []byte, err error) {
+	var buf bytes.Buffer
+	conn := replayConn{r: io.TeeReader(r, &buf)}
+	srv := tls.Server(conn, &tls.Config{
+		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+			sni = h.ServerName
+			return nil, errHelloSeen
+		},
+	})
+	if err := srv.Handshake(); !errors.Is(err, errHelloSeen) {
+		return "", nil, fmt.Errorf("read client hello: %w", err)
+	}
+	return sni, buf.Bytes(), nil
+}
+
+// handlePassthrough relays a CONNECT to a "passthrough" host without
+// terminating TLS, so the origin sees the client's own TLS and HTTP/2
+// fingerprint. What stays enforced: the CONNECT host is on the allowlist, the
+// port is 443, the address is vetted, and the SNI must name the CONNECT host
+// (otherwise the allowlist could be used to front for another site on the same
+// IP). What is lost: method, path and body rules, and credential injection.
+func handlePassthrough(clientConn net.Conn, clientR io.Reader, host, hostPort string, redirects Redirects) {
+	var addr string
+	if redirect, ok := lookupRedirect(host, redirects); ok {
+		addr = redirect
+	} else {
+		vetted, err := resolveVetted(host, "443")
+		if err != nil {
+			code := dialFailureStatus(err)
+			fmt.Fprintf(os.Stderr, "%s passthrough blocked for %s: %v\n", time.Now().Format(time.RFC3339), hostPort, err)
+			writeStatus(clientConn, code)
+			return
+		}
+		addr = vetted
+	}
+	fmt.Fprintf(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+	clientConn.SetDeadline(time.Now().Add(clientHandshakeTimeout))
+	sni, hello, err := peekClientHello(clientR)
+	clientConn.SetDeadline(time.Time{})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s passthrough %s: %v\n", time.Now().Format(time.RFC3339), host, err)
+		return
+	}
+	if normaliseHost(sni) != normaliseHost(host) {
+		fmt.Fprintf(os.Stderr, "%s blocked passthrough to %s: SNI %q does not match\n", time.Now().Format(time.RFC3339), host, sni)
+		return
+	}
+	if firstContact("PASSTHROUGH " + host) {
+		fmt.Fprintf(os.Stderr, "%s allowed passthrough CONNECT %s (not decrypted)\n", time.Now().Format(time.RFC3339), host)
+	}
+	// Dialled only now, so a connection that fails the SNI check never
+	// touches the remote server.
+	upstream, err := net.DialTimeout("tcp", addr, dialTimeout)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s passthrough dial error for %s: %v\n", time.Now().Format(time.RFC3339), hostPort, err)
+		return
+	}
+	defer upstream.Close()
+	if _, err := upstream.Write(hello); err != nil {
+		return
+	}
+	tunnel(clientR, clientConn, upstream, upstream)
 }
 
 func handleMITM(clientConn net.Conn, host, hostPort string, cfg Config, ca *certAuthority, redirects Redirects, credentials Credentials) {
